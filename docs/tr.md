@@ -175,8 +175,8 @@ flowchart LR
 
 ### Последовательная обработка записей на Leader
 Строго последовательное выполнение операций записи обеспечивается на уровне процесса `Shard Node`:
-1. Каждый узел запускается в **одном процессе** (`uvicorn --workers 1`) на одном цикле событий `asyncio`.
-2. Все обработчики операций, изменяющих состояние шарда (`hold`, `confirm`, фоновое освобождение `release`, смена роли и смена режима `LAGGING` → `IN_SYNC` после догонки), реализуются как `async def` и выполняются под **единой асинхронной блокировкой `write_lock = asyncio.Lock()`**.
+1. Каждый узел запускается в одном процессе (`uvicorn --workers 1`) на одном цикле событий `asyncio`.
+2. Все обработчики операций, изменяющих состояние шарда (`hold`, `confirm`, фоновое освобождение `release`, смена роли и смена режима `LAGGING` → `IN_SYNC` после догонки), реализуются как `async def` и выполняются под единой асинхронной блокировкой `write_lock = asyncio.Lock()`.
 3. `write_lock` захватывается до начала транзакции SQLite (`BEGIN IMMEDIATE`) и удерживается до завершения всей операции: локального коммита и (в режиме `IN_SYNC`) синхронной отправки записи WAL на Follower до получения `200 OK` или таймаута.
 4. Параллельные HTTP-запросы на запись выстраиваются в очередь на `write_lock` и выполняются строго по одному. Это гарантирует, что порядок выполнения операций совпадает с ростом `lsn` и исключает переупорядочивание записей при репликации.
 5. Запросы чтения (`GET /internal/seats/{event_id}`) `write_lock` не захватывают и читают зафиксированное состояние SQLite (режим `PRAGMA journal_mode=WAL`).
@@ -194,18 +194,18 @@ flowchart LR
 
 **Гарантии подтверждения и семантика `503`:**
 * Ответ `200 OK` от Follower означает, что запись с данным `lsn` применена на Follower в одной транзакции SQLite (таблицы `seats`, `bookings`, `idempotency_keys`, `wal_log`, `replica_state`) и сохранена на диске.
-* Удержание (`hold`) в режиме `LAGGING` фиксируется только на Leader (`replicated: false`). При отказе Leader до синхронизации такое удержание может быть потеряно: другой клиент займёт место, а запоздалый `confirm` первого получит `404 BOOKING_NOT_FOUND`.
+* Удержание (`hold`) в режиме `LAGGING` фиксируется только на Leader (`replicated: false`). При отказе Leader до синхронизации такое удержание может быть потеряно: другой клиент займёт место, а запоздалый `confirm` первого получит `503 REPLICA_UNAVAILABLE` до восстановления синхронной реплики и `404 BOOKING_NOT_FOUND` после возврата шарда в `IN_SYNC`.
 * **Семантика `503` после локального коммита `confirm`:** если Follower не ответил в течение 1 секунды после локальной фиксации `confirm`, Leader переводит шард в `LAGGING` и возвращает клиенту `503 REPLICA_UNAVAILABLE`. Для Leader неразличимы два случая:
-  1. *Follower не получил запись.* Если Leader остановится до возврата Follower, на новом Leader билета нет — место остаётся в прежнем статусе (после истечения TTL его сможет занять другой пользователь), а повтор `confirm` вернёт ошибку или выполнится заново после восстановления пары узлов.
+  1. *Follower не получил запись.* Если Leader остановится до возврата Follower, на новом Leader билета нет — место остаётся в прежнем статусе (`HELD` до исходного `expires_at`, затем `FREE`), а повтор `confirm` вернёт `503 REPLICA_UNAVAILABLE` до возврата реплики и выполнится заново после восстановления `IN_SYNC` (если удержание ещё не истекло).
   2. *Follower применил запись, но ответ `200 OK` потерялся.* Если Leader остановится, новый Leader (бывший Follower) уже содержит билет в статусе `BOOKED` и запись в `idempotency_keys`. Другой пользователь занять это место не сможет (`409 SEAT_TAKEN`), а повтор `confirm` от исходного пользователя вернёт сохранённый `200 BOOKED`.
 * **Правило возврата сохранённого ответа `confirm`:** в таблице `idempotency_keys` хранится флаг `replicated` (`0` или `1`). При локальной фиксации на Leader флаг записывается как `0` и обновляется в `1` после получения `200 OK` от Follower (либо после того, как Follower догнал `lsn` записи). При применении записи на Follower (через `/internal/replicate`, `/internal/wal` или `/internal/snapshot`) флаг сразу сохраняется как `1`, поскольку запись уже присутствует на обоих узлах.
   При повторе `confirm` с найденным ключом:
-  * если `record.replicated == 1` (или `record.lsn <= replicated_lsn`) → Leader сразу возвращает сохранённый `200 BOOKED` (`Idempotent-Replay: true`) в любом режиме, кроме `SWITCHING`;
-  * если `record.replicated == 0` и `record.lsn > replicated_lsn` → запись ещё не подтверждена вторым узлом (в том числе после полного перезапуска стенда); Leader пытается отправить её на Follower и возвращает `200` только после `200 OK` (иначе снова `503 REPLICA_UNAVAILABLE`).
+  * если `record.replicated == 1` (или `record.lsn <= replicated_lsn`) — Leader сразу возвращает сохранённый `200 BOOKED` (`Idempotent-Replay: true`) в любом режиме, кроме `SWITCHING`;
+  * если `record.replicated == 0` и `record.lsn > replicated_lsn` — запись ещё не подтверждена вторым узлом (в том числе после полного перезапуска стенда); Leader пытается отправить её на Follower и возвращает `200` только после `200 OK` (иначе снова `503 REPLICA_UNAVAILABLE`).
 
 ### Репликация журнала (WAL)
 
-На каждую успешную операцию (`hold`, `confirm`, `release`) Leader добавляет одну запись в `wal_log` в той же транзакции SQLite, что и изменение данных. Запись содержит готовые параметры изменения (`expires_at`, `booking_id`, данные для `idempotency_keys`), чтобы Follower применял её детерминированно.
+На каждую успешную операцию (`hold`, `confirm`, `release`) Leader добавляет одну запись в `wal_log` в той же транзакции SQLite, что и изменение данных. Запись содержит готовые параметры изменения (`expires_at`, `booking_id`, `expired_booking_id` при вытеснении просроченного удержания, данные для `idempotency_keys`), чтобы Follower применял её детерминированно.
 
 Пример записи WAL для `confirm`:
 
@@ -275,7 +275,7 @@ flowchart LR
 3. **Восстановление после полного перезапуска (данные сохранены на диске):** оба узла стартуют как Follower с ненулевым `current_term`. Gateway выбирает Лидером узел с более актуальным журналом, сравнивая лексикографически пару `(last_log_term, applied_lsn)` (при равенстве — первый узел по конфигурации). Новая эпоха задаётся монотонно: `new_term = max(node1.current_term, node2.current_term) + 1`. Выбранному узлу отправляется `promote` с `new_term`, второму — `follow` с `new_term`; при расхождении журналов второй узел синхронизируется через `DIVERGED` → `snapshot`.
 
 **Обнаружение отказа Leader:**
-Предпосылкой сценария переключения является фактическая остановка процесса или контейнера Leader (модель fail-stop). `API Gateway` обнаруживает это событие по 3 последовательным ошибкам соединения к `GET /internal/status` с интервалом 1 секунда (порт закрыт или имя не разрешается). Таймаут без ошибки соединения переключение не запускает (клиент получает `503`). При сетевом разделении (если старый Leader продолжает работать, но недоступен для Gateway) проверка `term` не останавливает локальную запись на нём до получения запроса с более высоким `term`; такой сценарий находится вне модели стенда.
+Переключение рассчитано на модель fail-stop — фактическую остановку процесса или контейнера Leader. `API Gateway` обнаруживает это событие по 3 последовательным ошибкам соединения к `GET /internal/status` с интервалом 1 секунда (порт закрыт или имя не разрешается). Таймаут без ошибки соединения переключение не запускает (клиент получает `503`). При сетевом разделении (если старый Leader продолжает работать, но недоступен для Gateway) проверка `term` не останавливает локальную запись на нём до получения запроса с более высоким `term`; такой сценарий находится вне модели стенда.
 
 **Порядок переключения:**
 1. `API Gateway` переводит шард в `SWITCHING`: запросы на запись сразу получают `503 SHARD_UNAVAILABLE`, чтение идёт на Follower.
@@ -329,8 +329,9 @@ flowchart LR
 
 **Средства имитации сбоев (активны только при `DEMO_FAULTS=1`):**
 * Заголовок `X-Debug-Drop-Response: true` на `API Gateway` — операция выполняется полностью, после чего TCP-соединение с клиентом разрывается без отправки ответа.
-* `POST /internal/debug/pause_replication` — приостанавливает применение записей WAL на Follower (имитация отставания).
+* `POST /internal/debug/pause_replication` — приостанавливает или возобновляет применение записей WAL на Follower (тело `{"paused": true}` / `{"paused": false}`; имитация отставания).
 * `POST /internal/debug/drop_replicate_ack` — Follower применяет запись WAL, но обрывает соединение до отправки `200 OK`.
+* `POST /internal/debug/pause_expiry` — приостанавливает или возобновляет фоновую задачу освобождения просроченных удержаний на Leader (тело `{"paused": true}` / `{"paused": false}`).
 * `POST /internal/debug/run_expiry` — немедленный запуск задачи освобождения просроченных удержаний (с опциональным `booking_id`).
 
 ## Технические сценарии
@@ -340,10 +341,11 @@ flowchart LR
 2. `API Gateway` вычисляет шард (`crc32(event_id) % 2`) и пересылает запрос на Leader с заголовком `X-Term`.
 3. Leader захватывает `write_lock` и в транзакции SQLite (`BEGIN IMMEDIATE`):
    1. проверяет `(event_id, user_id, Idempotency-Key)` в `idempotency_keys` (при совпадении — сценарий 3);
-   2. проверяет существование мероприятия и места (иначе откат и ответ `404 EVENT_NOT_FOUND` или `404 SEAT_NOT_FOUND`);
+   2. проверяет существование мероприятия и места (иначе откат и ответ `404 EVENT_NOT_FOUND` или `404 SEAT_NOT_FOUND`), запоминает текущий `booking_id` места (если оно в статусе `HELD` с истёкшим `hold_expires_at`);
    3. выполняет условный `UPDATE`:
       `UPDATE seats SET status='HELD', booking_id=:bid, hold_expires_at=:exp WHERE event_id=:e AND seat_id=:s AND (status='FREE' OR (status='HELD' AND hold_expires_at <= :now))`;
-   4. если изменена 1 строка — создаёт запись в `bookings`, сохраняет ключ в `idempotency_keys` (`replicated = 0`) и запись `hold` в `wal_log`, фиксирует транзакцию; просроченная прежняя бронь в ней же переводится в `EXPIRED`. Если изменено 0 строк — откат и ответ `409 SEAT_TAKEN`.
+   4. если изменено 0 строк — откат и ответ `409 SEAT_TAKEN`;
+   5. если изменена 1 строка — сначала переводит предыдущую просроченную бронь на это место (если она ещё в статусе `HELD`) в статус `EXPIRED`, затем создаёт новую запись в `bookings` (чтобы не нарушить уникальный индекс на активные брони), сохраняет ключ в `idempotency_keys` (`replicated = 0`) и запись `hold` в `wal_log` (с полем `expired_booking_id` при наличии, чтобы Follower воспроизвёл тот же порядок), фиксирует транзакцию.
 4. Уникальный частичный индекс на активные брони `(event_id, seat_id)` со статусами `HELD` и `BOOKED` служит дополнительной страховкой на уровне БД.
 5. В режиме `IN_SYNC` Leader отправляет запись WAL на Follower (`POST /internal/replicate`, таймаут 1 с), не отпуская `write_lock`.
 6. После `200 OK` от Follower Leader обновляет `replicated = 1` и `replicated_lsn`, освобождает `write_lock` и отвечает `201 Created` (`replicated: true`). При ошибке/таймауте Follower шард переводится в `LAGGING`, `write_lock` освобождается, клиент получает `201 Created` (`replicated: false`).
@@ -357,7 +359,7 @@ sequenceDiagram
 
     C->>GW: POST /api/v1/bookings/hold (Idempotency-Key)
     GW->>L: POST /internal/hold (X-Term)
-    L->>L: acquire write_lock; транзакция SQLite (ключ, проверка 404, UPDATE seats, booking, WAL)
+    L->>L: acquire write_lock; транзакция SQLite (ключ, 404, UPDATE seats, EXPIRE старой брони, INSERT booking, WAL)
     alt место занято
         L-->>GW: 409 SEAT_TAKEN (release write_lock)
         GW-->>C: 409 SEAT_TAKEN
@@ -377,15 +379,15 @@ sequenceDiagram
 ### Сценарий 2: Подтверждение билета (`confirm`)
 1. Клиент отправляет `POST /api/v1/bookings/confirm` с `{event_id, booking_id, user_id}` и новым `Idempotency-Key`.
 2. `API Gateway` определяет шард по `event_id` и пересылает запрос на Leader.
-3. Leader захватывает `write_lock` и **в первую очередь** проверяет `(event_id, user_id, Idempotency-Key)` в `idempotency_keys`:
-   * если ключ найден, но `request_hash` не совпадает → `422 IDEMPOTENCY_KEY_REUSED`;
-   * если ключ найден, `request_hash` совпадает и запись подтверждена на двух узлах (`record.replicated == 1` или `record.lsn <= replicated_lsn`) → сразу возвращает сохранённый `200 BOOKED` с заголовком `Idempotent-Replay: true`;
-   * если ключ найден, `request_hash` совпадает, но `record.replicated == 0` и `record.lsn > replicated_lsn` → пытается дореплицировать запись на Follower и возвращает `200` после `200 OK` (обновив `replicated = 1`), иначе отвечает `503 REPLICA_UNAVAILABLE`.
-4. Если ключ **не найден** (новая операция `confirm`): Leader проверяет режим шарда. Если режим не `IN_SYNC`, освобождает `write_lock` и отвечает `503 REPLICA_UNAVAILABLE`, не изменяя данные.
+3. Leader захватывает `write_lock` и в первую очередь проверяет `(event_id, user_id, Idempotency-Key)` в `idempotency_keys`:
+   * если ключ найден, но `request_hash` не совпадает — `422 IDEMPOTENCY_KEY_REUSED`;
+   * если ключ найден, `request_hash` совпадает и запись подтверждена на двух узлах (`record.replicated == 1` или `record.lsn <= replicated_lsn`) — сразу возвращает сохранённый `200 BOOKED` с заголовком `Idempotent-Replay: true`;
+   * если ключ найден, `request_hash` совпадает, но `record.replicated == 0` и `record.lsn > replicated_lsn` — пытается дореплицировать запись на Follower и возвращает `200` после `200 OK` (обновив `replicated = 1`), иначе отвечает `503 REPLICA_UNAVAILABLE`.
+4. Если ключ не найден (новая операция `confirm`): Leader проверяет режим шарда. Если режим не `IN_SYNC`, освобождает `write_lock` и отвечает `503 REPLICA_UNAVAILABLE`, не изменяя данные.
 5. В режиме `IN_SYNC` Leader в транзакции SQLite (`BEGIN IMMEDIATE`):
-   1. проверяет существование брони по `(booking_id, event_id)` → иначе `404 BOOKING_NOT_FOUND`;
-   2. проверяет владельца (`user_id`) → иначе `403 NOT_OWNER`;
-   3. проверяет статус и срок (`status == 'HELD'` и `expires_at > now`) → иначе `409 HOLD_EXPIRED`;
+   1. проверяет существование брони по `(booking_id, event_id)`, иначе `404 BOOKING_NOT_FOUND`;
+   2. проверяет владельца (`user_id`), иначе `403 NOT_OWNER`;
+   3. проверяет статус и срок (`status == 'HELD'` и `expires_at > now`), иначе `409 HOLD_EXPIRED`;
    4. обновляет `bookings` и `seats` в `BOOKED` условным `UPDATE` с проверкой `booking_id` и статуса `HELD`;
    5. сохраняет запись в `idempotency_keys` (с `lsn`, `term`, `replicated = 0`) и запись `confirm` в `wal_log`.
 6. Leader отправляет запись WAL на Follower. После `200 OK` от Follower обновляет `replicated = 1` и `replicated_lsn`, освобождает `write_lock` и отвечает `200 BOOKED`. Если Follower не ответил, переводит шард в `LAGGING`, освобождает `write_lock` и отвечает `503 REPLICA_UNAVAILABLE`.
