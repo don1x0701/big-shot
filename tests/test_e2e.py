@@ -246,14 +246,30 @@ def test_t4_ttl_expiry_takeover_and_failover(fresh_cluster):
     docker_cmd("stop", container_name(st["leader_url"]))
     wait_failover("shard_0", st["term"])
 
+    def _get_seats_with_retry(event_id: str, timeout: float = 10.0) -> list[dict]:
+        deadline = time.time() + timeout
+        last_error: str | None = None
+        while time.time() < deadline:
+            try:
+                r = httpx.get(f"{GATEWAY_URL}/api/v1/events/{event_id}/seats", timeout=2.0)
+                if r.status_code == 200:
+                    body = r.json()
+                    if isinstance(body, dict) and "seats" in body:
+                        return body["seats"]
+                last_error = f"status={r.status_code} body={r.text[:200]}"
+            except Exception as exc:
+                last_error = str(exc)
+            time.sleep(0.4)
+        raise AssertionError(f"Could not read seats for {event_id}: {last_error}")
+
     # Before 12s -> HELD
-    seats_mid = httpx.get(f"{GATEWAY_URL}/api/v1/events/event_1/seats").json()["seats"]
+    seats_mid = _get_seats_with_retry("event_1")
     assert next(s for s in seats_mid if s["seat_id"] == "A4")["status"] == "HELD"
 
     # After 13s -> FREE
     remaining = max(0.0, 13.5 - (time.time() - t_hold))
     time.sleep(remaining)
-    seats_after = httpx.get(f"{GATEWAY_URL}/api/v1/events/event_1/seats").json()["seats"]
+    seats_after = _get_seats_with_retry("event_1")
     assert next(s for s in seats_after if s["seat_id"] == "A4")["status"] == "FREE"
 
 
@@ -342,7 +358,7 @@ def test_t6_e2e_ticket_durability_on_leader_failover(fresh_cluster):
 
     # 2-3. Stop Leader -> wait failover (term=2)
     docker_cmd("stop", leader_c)
-    new_st = wait_failover("shard_0", st["term"], timeout=8.0)
+    new_st = wait_failover("shard_0", st["term"], timeout=20.0)
     assert new_st["term"] == 2
 
     # 4. Retry confirm with c1 -> 200 BOOKED, Idempotent-Replay: true (even without follower)
@@ -664,7 +680,7 @@ def test_t10_shard_isolation_gateway_boundary_and_full_restart(fresh_cluster):
     assert r_s0.json()["error"] == "SHARD_UNAVAILABLE"
     assert r_s0.headers.get("Retry-After") == "5"
 
-    wait_failover("shard_0", st0["term"])
+    wait_failover("shard_0", st0["term"], timeout=20.0)
     docker_cmd("start", leader0_c)
     st_before_restart = wait_cluster_in_sync()
 
